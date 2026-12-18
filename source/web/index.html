@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="hush-token" content="__HUSH_TOKEN__">
+  <title>Hush — 安静地上网</title>
+  <link rel="icon" href="/favicon.png" type="image/png" sizes="256x256">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <button class="sidebar-scrim" id="sidebarScrim" aria-label="关闭导航" tabindex="-1"></button>
+  <div class="app-shell" id="appShell">
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 256 256" width="34" height="34"><rect x="9" y="9" width="238" height="238" rx="58" fill="#141413"/><rect x="70" y="113" width="116" height="30" rx="15" fill="#fff"/></svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Hush</span>
+          <span class="brand-tag">a quieter internet</span>
+        </div>
+        <button class="icon-btn sidebar-collapse" id="collapseBtn" title="折叠侧栏" aria-label="折叠侧栏">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="m15 10-2 2 2 2"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav">
+        <div class="nav-label">工作台</div>
+        <a class="nav-item" href="#/overview" data-view="overview">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+          <span>总览</span>
+        </a>
+        <a class="nav-item" href="#/logs" data-view="logs">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/><circle cx="19" cy="18" r="1.2" fill="currentColor" stroke="none"/></svg>
+          <span>请求日志</span>
+          <span class="nav-count" id="navLogsCount" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/filters" data-view="filters">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>
+          <span>过滤规则</span>
+        </a>
+        <a class="nav-item" href="#/settings" data-view="settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9"/><path d="M19 6h1"/><path d="M4 12h2"/><path d="M12 12h8"/><path d="M4 18h8"/><path d="M18 18h2"/><circle cx="16" cy="6" r="2.2"/><circle cx="9" cy="12" r="2.2"/><circle cx="15" cy="18" r="2.2"/></svg>
+          <span>设置</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="side-status" id="sideStatus">
+        <div class="side-status-head">
+          <span class="status-orb" id="sideOrb"><span class="status-orb-core"></span></span>
+          <div class="side-text">
+            <div class="side-title" id="sideTitle">保护已开启</div>
+            <div class="side-meta" id="sideMeta">正在读取状态…</div>
+          </div>
+        </div>
+        <div class="side-proxy" id="sideProxy">
+          <span class="mono-label">LOCAL PROXY</span>
+          <span class="mono-value" id="sideProxyAddr">127.0.0.1</span>
+        </div>
+      </div>
+
+      <div class="side-foot">
+        <span class="mono" id="sideVersion">v1.0.0</span>
+        <span class="local-note"><span class="tiny-dot"></span>仅本机</span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu" id="mobileMenu" aria-label="打开导航">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+          <div class="crumbs">
+            <span class="crumb-root">本机</span>
+            <span class="crumb-sep">/</span>
+            <span id="crumbCurrent">总览</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="proxy-pill" id="proxyPill">
+            <span class="pill-dot"></span>
+            <span id="proxyPillText">读取中…</span>
+          </div>
+          <button class="icon-btn" id="refreshBtn" title="立即刷新" aria-label="立即刷新">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.35 5.65"/><path d="M20 4v7h-7"/></svg>
+          </button>
+          <button class="master-switch" id="masterSwitch" role="switch" aria-checked="false" aria-label="保护开关" disabled>
+            <span class="master-label" id="masterLabel">保护中</span>
+            <span class="switch-track"><span class="switch-knob"></span></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="notice-bar" id="noticeBar" hidden>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+        <span id="noticeText"></span>
+        <button class="notice-close" id="noticeClose" aria-label="关闭提示">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+
+      <div class="view-root" id="viewRoot">
+        <!-- Views are built once by app.js and toggled for instant navigation. -->
+      </div>
+    </main>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+
+  <div class="modal-backdrop" id="modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
+      <div class="modal-icon" id="modalIcon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+      </div>
+      <h2 id="modalTitle">确认操作</h2>
+      <p id="modalText"></p>
+      <div class="modal-actions">
+        <button class="btn ghost" id="modalCancel">取消</button>
+        <button class="btn primary" id="modalConfirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="goodbye" id="goodbye" hidden>
+    <div class="goodbye-card">
+      <div class="brand-mark goodbye-mark" aria-hidden="true">
+        <svg viewBox="0 0 256 256" width="56" height="56"><rect x="9" y="9" width="238" height="238" rx="58" fill="#141413"/><rect x="70" y="113" width="116" height="30" rx="15" fill="#fff"/></svg>
+      </div>
+      <div class="eyebrow">UNTIL NEXT TIME</div>
+      <h1>Hush 已退出</h1>
+      <p>系统代理已恢复，现在可以安全关闭这个窗口。</p>
+      <span class="goodbye-note">下次打开 Hush 时，会自动继续保护。</span>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
