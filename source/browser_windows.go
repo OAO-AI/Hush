@@ -22,6 +22,9 @@ var (
 	procShowWindow      = modUser32.NewProc("ShowWindow")
 	procSendMessageW    = modUser32.NewProc("SendMessageW")
 	procGetDpiForSystem = modUser32.NewProc("GetDpiForSystem")
+	procGetWindowRect   = modUser32.NewProc("GetWindowRect")
+	procMonitorFromWindow = modUser32.NewProc("MonitorFromWindow")
+	procSetWindowPos      = modUser32.NewProc("SetWindowPos")
 	enumWindowsCallback = syscall.NewCallback(enumUIWindowProc)
 	uiWindowMu          sync.Mutex // serializes open/focus so rapid clicks cannot spawn two windows
 	uiWindowFound       uintptr
@@ -189,7 +192,15 @@ func openAppWindow(url, profileDir string) {
 			"--disable-sync",
 			"--disable-background-mode",
 			"--no-service-autorun",
-			"--disable-features=msEdgeFirstRunExperience,msEdgeSidebarV2",
+			"--disable-component-update",
+			"--disable-background-networking",
+			"--disable-domain-reliability",
+			"--no-pings",
+			"--disable-client-side-phishing-detection",
+			"--disable-extensions",
+			"--disk-cache-size=20971520",
+			"--media-cache-size=10485760",
+			"--disable-features=msEdgeFirstRunExperience,msEdgeSidebarV2,OptimizationHints",
 			"--window-size=1320,860",
 		)
 		if err := cmd.Start(); err == nil {
@@ -202,6 +213,9 @@ func openAppWindow(url, profileDir string) {
 				time.Sleep(125 * time.Millisecond)
 				if hwnd := findHushWindow(); hwnd != 0 {
 					applyHushWindowIcons(hwnd)
+					centerHushWindow(hwnd)
+					time.Sleep(120 * time.Millisecond)
+					centerHushWindow(hwnd)
 					return
 				}
 			}
@@ -212,6 +226,71 @@ func openAppWindow(url, profileDir string) {
 	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
 	if err := cmd.Start(); err == nil {
 		go func() { _ = cmd.Wait() }()
+	}
+}
+
+// centerHushWindow moves a freshly created Hush window to the centre of the
+// work area of the monitor it sits on, keeping Chromium's window size.
+func centerHushWindow(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	var rc mnuRect
+	if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok == 0 {
+		return
+	}
+	w := rc.right - rc.left
+	h := rc.bottom - rc.top
+	if w <= 0 || h <= 0 {
+		return
+	}
+	const monitorDefaultToNearest = 2
+	mon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest)
+	if mon == 0 {
+		return
+	}
+	var mi mnuMonitorInfo
+	mi.cbSize = uint32(unsafe.Sizeof(mi))
+	if ok, _, _ := mnuProcGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok == 0 {
+		return
+	}
+	wa := mi.rcWork
+	if wa.right <= wa.left || wa.bottom <= wa.top {
+		return
+	}
+	x := wa.left + (wa.right-wa.left-w)/2
+	y := wa.top + (wa.bottom-wa.top-h)/2
+	if x < wa.left {
+		x = wa.left
+	}
+	if y < wa.top {
+		y = wa.top
+	}
+	const swpNoSize = 0x0001
+	const swpNoZOrder = 0x0004
+	const swpNoActivate = 0x0010
+	procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoZOrder|swpNoActivate)
+}
+
+// closeHushWindows asks any open Hush UI window to close and waits briefly for
+// it to disappear. Called during Shutdown so quitting from the tray also closes
+// the front-end Edge app window.
+func closeHushWindows() {
+	deadline := time.Now().Add(900 * time.Millisecond)
+	posted := map[uintptr]bool{}
+	for {
+		hwnd := findHushWindow()
+		if hwnd == 0 {
+			return
+		}
+		if !posted[hwnd] {
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			posted[hwnd] = true
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(60 * time.Millisecond)
 	}
 }
 

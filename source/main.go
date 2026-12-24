@@ -41,6 +41,7 @@ func main() {
 	}
 	closeLog := initLogging(dataDir)
 	defer closeLog()
+	cleanUiCache(filepath.Join(dataDir, "ui-profile"), 1)
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("FATAL panic: %v\n%s", r, debug.Stack())

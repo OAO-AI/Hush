@@ -613,6 +613,9 @@ func (a *App) Shutdown() {
 	}
 	t0 := time.Now()
 	log.Printf("shutdown: starting cleanup")
+	closeHushWindows()
+	time.Sleep(500 * time.Millisecond)
+	cleanUiCache(filepath.Join(a.dataDir, "ui-profile"), 4)
 	_, _ = a.disableProtection()
 	a.stats.Flush()
 	close(a.stopStats)
