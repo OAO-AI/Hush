@@ -109,10 +109,13 @@ const state = {
   logQuery: '',
   logSig: '',
   logSeq: 0,
+  logKey: '',
+  logMaxId: 0,
   logDebounce: null,
   recent: [],
   recentSig: '',
   recentSeq: 0,
+  recentMaxId: 0,
   listSig: '',
   listPending: new Set(),
   customDirty: false,
@@ -930,10 +933,21 @@ async function loadRecent() {
   if (state.exited || !state.data) return;
   const seq = ++state.recentSeq;
   try {
-    const res = await api('/api/logs?filter=blocked&limit=6');
+    // Incremental poll: only ask for entries newer than the newest one we hold.
+    const res = await api('/api/logs?filter=blocked&limit=6&sinceId=' + state.recentMaxId);
     if (seq !== state.recentSeq) return;
     const before = state.recent.map(e => e.id).join(',');
-    state.recent = res.entries || [];
+    if (res.incremental) {
+      const seen = new Set(state.recent.map(e => e.id));
+      const fresh = (res.entries || []).filter(e => !seen.has(e.id));
+      if (fresh.length) state.recent = fresh.concat(state.recent).slice(0, 6);
+      const total = Number(res.total) || 0;
+      if (total === 0 && state.recent.length) state.recent = [];
+      state.recentMaxId = state.recent.length ? state.recent[0].id : state.recentMaxId;
+    } else {
+      state.recent = res.entries || [];
+      state.recentMaxId = state.recent.length ? state.recent[0].id : 0;
+    }
     const after = state.recent.map(e => e.id).join(',');
     if (before !== after) state.recentSig = '';
     renderRecent();
@@ -943,13 +957,41 @@ async function loadRecent() {
 async function loadLogs() {
   if (state.exited || !state.data) return;
   const seq = ++state.logSeq;
+  const query = state.logQuery.trim();
+  const key = state.logFilter + '|' + query;
   const params = new URLSearchParams({ filter: state.logFilter, limit: '200' });
-  if (state.logQuery.trim()) params.set('q', state.logQuery.trim());
+  if (query) params.set('q', query);
+  const canInc = state.logKey === key && state.logTotal >= state.logs.length;
+  // Incremental poll: fetch only entries with id > newest we already have.
+  if (canInc) params.set('sinceId', String(state.logMaxId));
   try {
     const res = await api('/api/logs?' + params.toString());
     if (seq !== state.logSeq) return;
-    state.logs = res.entries || [];
-    state.logTotal = Number(res.total) || 0;
+    const total = Number(res.total) || 0;
+    if (res.incremental) {
+      const fresh = res.entries || [];
+      const seen = new Set(state.logs.map(e => e.id));
+      const added = fresh.filter(e => !seen.has(e.id));
+      if (total < state.logTotal) {
+        // Server log store was cleared: rebuild from the fresh entries only.
+        state.logs = added.slice(0, 200);
+        state.logTotal = total;
+        state.logMaxId = state.logs.length ? state.logs[0].id : state.logMaxId;
+        state.logKey = key;
+      } else if (added.length) {
+        state.logs = added.concat(state.logs).slice(0, 200);
+        state.logTotal = total;
+        state.logMaxId = state.logs[0].id;
+      } else {
+        state.logTotal = total;
+        if (state.logs.length) state.logMaxId = state.logs[0].id;
+      }
+    } else {
+      state.logs = res.entries || [];
+      state.logTotal = total;
+      state.logKey = key;
+      state.logMaxId = state.logs.length ? state.logs[0].id : 0;
+    }
     renderLogs();
   } catch (_) { /* state poll surfaces connection errors */ }
 }
@@ -1065,8 +1107,11 @@ async function clearLogs() {
     state.logs = [];
     state.logTotal = 0;
     state.logSig = '';
+    state.logKey = '';
+    state.logMaxId = 0;
     state.recent = [];
     state.recentSig = '';
+    state.recentMaxId = 0;
     applyState(s);
     renderRecent(true);
     renderLogs(true);
