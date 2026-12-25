@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"net"
 	"strings"
+	"sync"
 )
 
 // ParsedList is the host-level subset of an Adblock-style filter list.
@@ -31,13 +32,40 @@ type Match struct {
 	Source  string
 }
 
-// RuleSnapshot is an immutable view of the active rule set.
+// RuleSnapshot is an immutable view of the active rule set (the rule maps are
+// never mutated after construction); it also carries a bounded, sharded
+// lookup cache so repeated requests to the same host skip suffix walking.
 type RuleSnapshot struct {
 	Blocks     map[string]string
 	Allows     map[string]struct{}
 	RuleCount  int
 	AllowCount int
 	ListCount  int
+
+	cache [matchCacheShards]matchCacheShard
+}
+
+const (
+	matchCacheShards   = 16
+	matchCachePerShard = 256
+)
+
+type matchCacheShard struct {
+	mu sync.RWMutex
+	m  map[string]Match
+}
+
+func (s *RuleSnapshot) cacheFor(h string) *matchCacheShard {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	hsh := uint32(offset32)
+	for i := 0; i < len(h); i++ {
+		hsh ^= uint32(h[i])
+		hsh *= prime32
+	}
+	return &s.cache[hsh%matchCacheShards]
 }
 
 // Match walks the domain suffixes from most specific to least specific.
@@ -52,6 +80,27 @@ func (s *RuleSnapshot) Match(host string) Match {
 	if h == "" || net.ParseIP(h) != nil {
 		return Match{}
 	}
+	sh := s.cacheFor(h)
+	sh.mu.RLock()
+	cached, hit := sh.m[h]
+	sh.mu.RUnlock()
+	if hit {
+		return cached
+	}
+	res := s.matchUncached(h)
+	sh.mu.Lock()
+	if sh.m == nil {
+		sh.m = make(map[string]Match, 64)
+	} else if len(sh.m) >= matchCachePerShard {
+		// Bounded: drop the shard wholesale rather than grow without limit.
+		sh.m = make(map[string]Match, 64)
+	}
+	sh.m[h] = res
+	sh.mu.Unlock()
+	return res
+}
+
+func (s *RuleSnapshot) matchUncached(h string) Match {
 	for suffix := h; ; {
 		if _, ok := s.Allows[suffix]; ok {
 			return Match{Blocked: false, Rule: suffix, Source: "allowlist"}

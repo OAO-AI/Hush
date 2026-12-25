@@ -306,48 +306,34 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 }
 
 func (t *Tray) showMenu() {
-	var pt point
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	menu, _, _ := procCreatePopupMenu.Call()
-	if menu == 0 {
-		return
-	}
-	defer procDestroyMenu.Call(menu)
-	appendMenuItem := func(flags uintptr, id uintptr, text string) {
-		p, _ := syscall.UTF16PtrFromString(text)
-		procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
-	}
 	t.mu.Lock()
 	active := t.status
+	tip := t.tip
 	t.mu.Unlock()
 
-	appendMenuItem(mfString, 1, "打开 Hush")
-	appendMenuItem(mfSeparator, 0, "")
-	if active {
-		appendMenuItem(mfString, 2, "暂停保护（恢复系统代理）")
-	} else {
-		appendMenuItem(mfString, 2, "开启保护")
+	entries := []trayMenuEntry{
+		{kind: menuKindHeading, text: "Hush"},
+		{kind: menuKindStatus, text: trayMenuStatus(tip, "正在启动")},
+		{kind: menuKindSep},
+		{kind: menuKindItem, text: "打开 Hush", click: func() {
+			if t.onOpen != nil {
+				goGuarded("tray open", t.onOpen)
+			}
+		}},
+		{kind: menuKindSep},
+		{kind: menuKindCheck, text: "启用保护", checked: active, click: func() {
+			if t.onToggle != nil {
+				goGuarded("tray toggle", t.onToggle)
+			}
+		}},
+		{kind: menuKindSep},
+		{kind: menuKindItem, text: "退出 Hush（恢复代理）", click: func() {
+			if t.onExit != nil {
+				goGuarded("tray exit", t.onExit)
+			}
+		}},
 	}
-	appendMenuItem(mfSeparator, 0, "")
-	appendMenuItem(mfString, 3, "退出 Hush（恢复系统代理）")
-
-	procSetForegroundWindow.Call(t.hwnd)
-	cmd, _, _ := procTrackPopupMenu.Call(menu, tpmReturnCmd|tpmNoNotify|tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, t.hwnd, 0)
-	procPostMessageW.Call(t.hwnd, 0, 0, 0)
-	switch cmd {
-	case 1:
-		if t.onOpen != nil {
-			goGuarded("tray open", t.onOpen)
-		}
-	case 2:
-		if t.onToggle != nil {
-			goGuarded("tray toggle", t.onToggle)
-		}
-	case 3:
-		if t.onExit != nil {
-			goGuarded("tray exit", t.onExit)
-		}
-	}
+	showTrayMenu("HushTrayMenuClass", entries)
 }
 
 func (t *Tray) SetStatus(active bool) {

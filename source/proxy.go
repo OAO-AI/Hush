@@ -17,21 +17,27 @@ import (
 
 type proxyCtxKey int
 
-const (
-	ctxKeyStart proxyCtxKey = iota
-	ctxKeyTarget
-	ctxKeyScheme
-)
+const ctxKeyMeta proxyCtxKey = iota
+
+// reqMeta carries per-request bookkeeping in a single context value instead
+// of four separate WithValue allocations per proxied request.
+type reqMeta struct {
+	host   string
+	scheme string
+	url    string
+	start  time.Time
+}
 
 // ProxyController handles HTTP proxy requests, HTTPS CONNECT tunnels and
 // (if the user already had one) an upstream HTTP proxy chain.
 type ProxyController struct {
-	app       *App
-	ownAddr   string
-	upstream  atomic.Value // string host:port, empty means direct
-	dialer    *net.Dialer
-	transport *http.Transport
-	rev       *httputil.ReverseProxy
+	app         *App
+	ownAddr     string
+	upstream    atomic.Value // string host:port, empty means direct
+	upstreamURL atomic.Pointer[url.URL]
+	dialer      *net.Dialer
+	transport   *http.Transport
+	rev         *httputil.ReverseProxy
 }
 
 func newProxyController(app *App) *ProxyController {
@@ -40,11 +46,7 @@ func newProxyController(app *App) *ProxyController {
 	pc.dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	pc.transport = &http.Transport{
 		Proxy: func(req *http.Request) (*url.URL, error) {
-			up := pc.Upstream()
-			if up == "" {
-				return nil, nil
-			}
-			return url.Parse("http://" + up)
+			return pc.upstreamURL.Load(), nil
 		},
 		DialContext:           pc.dialer.DialContext,
 		ForceAttemptHTTP2:     false,
@@ -104,6 +106,13 @@ func (pc *ProxyController) SetUpstream(up, ownAddr string) {
 		up = ""
 	}
 	pc.upstream.Store(up)
+	if up == "" {
+		pc.upstreamURL.Store(nil)
+	} else if u, err := url.Parse("http://" + up); err == nil {
+		pc.upstreamURL.Store(u)
+	} else {
+		pc.upstreamURL.Store(nil)
+	}
 	pc.transport.CloseIdleConnections()
 }
 
@@ -136,10 +145,7 @@ func (pc *ProxyController) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	urlStr := scheme + "://" + target + r.URL.RequestURI()
-	ctx := context.WithValue(r.Context(), ctxKeyStart, start)
-	ctx = context.WithValue(ctx, ctxKeyTarget, host)
-	ctx = context.WithValue(ctx, ctxKeyScheme, scheme)
-	ctx = context.WithValue(ctx, ctxKeyFullURL, urlStr)
+	ctx := context.WithValue(r.Context(), ctxKeyMeta, &reqMeta{host: host, scheme: scheme, url: urlStr, start: start})
 
 	if pc.app.Filtering() {
 		if m := pc.app.Match(host); m.Blocked {
@@ -157,8 +163,6 @@ func (pc *ProxyController) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	pc.rev.ServeHTTP(w, r.WithContext(ctx))
 }
-
-const ctxKeyFullURL proxyCtxKey = 100
 
 func (pc *ProxyController) handleConnect(w http.ResponseWriter, r *http.Request) {
 	target := strings.TrimSpace(r.Host)
@@ -246,9 +250,11 @@ func relayTunnel(clientConn net.Conn, clientReader io.Reader, upConn net.Conn, u
 		done <- struct{}{}
 	}()
 	<-done
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(4 * time.Second):
+	case <-timer.C:
 	}
 }
 
@@ -306,13 +312,13 @@ func (pc *ProxyController) record(r *http.Request, status, rule, source, _ strin
 	if !pc.app.Filtering() {
 		return
 	}
-	host, _ := r.Context().Value(ctxKeyTarget).(string)
-	scheme, _ := r.Context().Value(ctxKeyScheme).(string)
-	urlStr, _ := r.Context().Value(ctxKeyFullURL).(string)
-	start, _ := r.Context().Value(ctxKeyStart).(time.Time)
+	meta, _ := r.Context().Value(ctxKeyMeta).(*reqMeta)
+	if meta == nil {
+		return
+	}
 	dur := int64(0)
-	if !start.IsZero() {
-		dur = time.Since(start).Milliseconds()
+	if !meta.start.IsZero() {
+		dur = time.Since(meta.start).Milliseconds()
 	}
 	method := r.Method
 	client := ""
@@ -320,7 +326,7 @@ func (pc *ProxyController) record(r *http.Request, status, rule, source, _ strin
 		client = clientIP(r.RemoteAddr)
 	}
 	pc.app.RecordRequest(LogEntry{
-		Host: host, URL: urlStr, Method: method, Scheme: scheme, Status: status,
+		Host: meta.host, URL: meta.url, Method: method, Scheme: meta.scheme, Status: status,
 		Rule: rule, Source: source, Client: client, DurationMs: dur,
 	})
 }

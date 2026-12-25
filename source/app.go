@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +68,14 @@ type App struct {
 	filterOn atomic.Bool
 	sysOwned atomic.Bool
 
+	// Cached process-level facts so /api/state polling stays cheap.
+	exeMB       float64
+	edgeOK      bool
+	autoStartOn atomic.Bool
+	memMu       sync.Mutex
+	memCached   float64
+	memCachedAt time.Time
+
 	sysMu     sync.Mutex
 	backup    *ProxyBackup // guarded by sysMu
 	proxyPort int
@@ -84,6 +91,11 @@ type App struct {
 	updateSummary   string
 	updateSummaryAt time.Time
 	updateRunning   bool
+
+	// Reused HTTP client for list downloads (rebuilt only if upstream changes).
+	fetchMu       sync.Mutex
+	fetchClient   *http.Client
+	fetchUpstream string
 
 	shutting  atomic.Bool
 	stopStats chan struct{}
@@ -122,6 +134,13 @@ func NewApp(opts Options) (*App, error) {
 	a.logs = newLogStore()
 	a.proxy = newProxyController(a)
 	a.coreParsed = ParseFilter(coreDomainsData)
+	if exe, err := os.Executable(); err == nil {
+		if st, serr := os.Stat(exe); serr == nil {
+			a.exeMB = float64(st.Size()) / (1024 * 1024)
+		}
+	}
+	a.edgeOK = edgeAvailable()
+	a.autoStartOn.Store(isAutoStartEnabled())
 	a.loadBackup()
 	a.loadListCaches()
 	a.rebuildEngine()
@@ -134,139 +153,6 @@ func (a *App) saveConfig() error {
 	defer a.cfg.mu.Unlock()
 	return a.cfg.saveLocked()
 }
-
-func (a *App) loadBackup() {
-	raw, err := os.ReadFile(a.backupPath)
-	if err != nil {
-		return
-	}
-	var b ProxyBackup
-	if json.Unmarshal(raw, &b) != nil || b.OwnProxy == "" {
-		_ = os.Remove(a.backupPath)
-		return
-	}
-	a.backup = &b
-}
-
-func (a *App) loadListCaches() {
-	a.cfg.mu.Lock()
-	defer a.cfg.mu.Unlock()
-	for i := range a.cfg.cfg.Lists {
-		lc := &a.cfg.cfg.Lists[i]
-		if lc.BuiltIn {
-			lc.Enabled = true
-			lc.RuleCount = len(a.coreParsed.Blocks)
-			lc.AllowCount = len(a.coreParsed.Allows)
-			lc.Skipped = a.coreParsed.Skipped
-			lc.Error = ""
-			continue
-		}
-		blocks, errB := readDomainFile(filepath.Join(a.listsDir, lc.ID+".block"))
-		allows, errA := readDomainFile(filepath.Join(a.listsDir, lc.ID+".allow"))
-		if errB != nil || errA != nil {
-			delete(a.cache, lc.ID)
-			lc.RuleCount = 0
-			lc.AllowCount = 0
-			continue
-		}
-		a.cache[lc.ID] = &cachedList{blocks: blocks, allows: allows}
-		lc.RuleCount = len(blocks)
-		lc.AllowCount = len(allows)
-	}
-}
-
-func readDomainFile(path string) ([]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			out = append(out, line)
-		}
-	}
-	return out, nil
-}
-
-func writeDomainFile(path string, domains []string) error {
-	return writeFileAtomic(path, []byte(strings.Join(domains, "\n")+"\n"), 0o600)
-}
-
-// rebuildEngine creates a fresh immutable lookup snapshot from enabled lists
-// and custom rules. It is safe to call after any rule/config change.
-func (a *App) rebuildEngine() {
-	a.rebuildMu.Lock()
-	defer a.rebuildMu.Unlock()
-
-	a.cfg.mu.Lock()
-	blocks := make(map[string]string, 8192)
-	allows := make(map[string]struct{}, 512)
-	for _, d := range a.coreParsed.Blocks {
-		blocks[d] = "Hush 核心规则"
-	}
-	for _, d := range a.coreParsed.Allows {
-		allows[d] = struct{}{}
-	}
-	listCount := 1
-	for _, lc := range a.cfg.cfg.Lists {
-		if lc.BuiltIn || !lc.Enabled {
-			continue
-		}
-		c := a.cache[lc.ID]
-		if c == nil {
-			continue
-		}
-		listCount++
-		for _, d := range c.blocks {
-			if _, exists := blocks[d]; !exists {
-				blocks[d] = lc.Name
-			}
-		}
-		for _, d := range c.allows {
-			allows[d] = struct{}{}
-		}
-	}
-	custom := ParseCustomRules(a.cfg.cfg.CustomRules)
-	for _, d := range custom.Blocks {
-		blocks[d] = "自定义规则"
-	}
-	for _, d := range custom.Allows {
-		allows[d] = struct{}{}
-	}
-	a.customBlocks = len(custom.Blocks)
-	a.customAllows = len(custom.Allows)
-	a.customIgnore = custom.Ignored
-	a.cfg.mu.Unlock()
-
-	a.engine.Store(&RuleSnapshot{
-		Blocks: blocks, Allows: allows,
-		RuleCount: len(blocks), AllowCount: len(allows), ListCount: listCount,
-	})
-}
-
-func (a *App) Match(host string) Match {
-	return a.engine.Load().Match(host)
-}
-
-func (a *App) Snapshot() *RuleSnapshot { return a.engine.Load() }
-
-func (a *App) Filtering() bool { return a.filterOn.Load() }
-
-func (a *App) RecordRequest(e LogEntry) {
-	if a.shutting.Load() {
-		return
-	}
-	a.stats.Record(e.Status == "blocked")
-	a.logs.Add(e)
-}
-
-func (a *App) proxyAddr() string {
-	return "127.0.0.1:" + itoa(a.proxyPort)
-}
-
-const proxyBypassList = "<local>;localhost;127.*;[::1];10.*;192.168.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;*.local"
 
 func listenLocal(preferred, skip int) (net.Listener, int, error) {
 	for p := preferred; p < preferred+40; p++ {
@@ -403,204 +289,6 @@ func (a *App) statsFlusher() {
 		case <-a.stopStats:
 			return
 		}
-	}
-}
-
-// SetProtection is the user-facing master switch.
-func (a *App) SetProtection(enabled bool) error {
-	if enabled {
-		if err := a.enableProtection(); err != nil {
-			return err
-		}
-	} else {
-		if _, err := a.disableProtection(); err != nil {
-			return err
-		}
-	}
-	a.cfg.mu.Lock()
-	a.cfg.cfg.Protection = enabled
-	err := a.cfg.saveLocked()
-	a.cfg.mu.Unlock()
-	a.updateTray()
-	return err
-}
-
-func (a *App) enableProtection() error {
-	a.sysMu.Lock()
-	defer a.sysMu.Unlock()
-	if a.Filtering() {
-		return nil
-	}
-	if a.opts.NoSystemProxy {
-		a.proxy.SetUpstream("", a.proxyAddr())
-		a.filterOn.Store(true)
-		a.sysOwned.Store(false)
-		a.notice = ""
-		a.updateTray()
-		return nil
-	}
-	own := a.proxyAddr()
-	cur, err := readCurrentProxySettings()
-	if err != nil {
-		a.notice = "读取系统代理设置失败：" + err.Error()
-		return errors.New(a.notice)
-	}
-	// A backup from a crashed run is only trustworthy if the system proxy
-	// still points at the previous Hush listener.
-	if a.backup != nil {
-		if !(cur.ProxyEnable && strings.EqualFold(cur.ProxyServer, a.backup.OwnProxy) && cur.AutoConfigURL == "") {
-			log.Printf("protection: discarding stale proxy backup (system proxy no longer points to Hush)")
-			a.backup = nil
-			_ = os.Remove(a.backupPath)
-		}
-	}
-	if a.backup == nil {
-		b, berr := readProxyBackup()
-		if berr != nil {
-			a.notice = "读取系统代理备份失败：" + berr.Error()
-			return errors.New(a.notice)
-		}
-		orig := b.settings()
-		if orig.ProxyEnable && strings.EqualFold(orig.ProxyServer, own) {
-			// Defensive: never restore a backup pointing back to ourselves.
-			b.ProxyEnable = newRegDWORD(0)
-			b.ProxyServer = RegValue{}
-			b.ProxyOverride = RegValue{}
-			b.AutoConfigURL = RegValue{}
-		}
-		up := upstreamFromBackup(b, own)
-		a.backup = &ProxyBackup{Original: b, OwnProxy: own, Upstream: up, CreatedAt: time.Now().Format(time.RFC3339)}
-		if err := a.saveBackupLocked(); err != nil {
-			a.backup = nil
-			a.notice = "保存代理备份失败：" + err.Error()
-			return errors.New(a.notice)
-		}
-	} else {
-		// Resume after a crash: keep the original backup and upstream, retarget own address.
-		log.Printf("protection: resuming after unclean exit using backup created at %s", a.backup.CreatedAt)
-		a.backup.OwnProxy = own
-		a.backup.Upstream = upstreamFromBackup(a.backup.Original, own)
-		if err := a.saveBackupLocked(); err != nil {
-			a.notice = "保存代理备份失败：" + err.Error()
-			return errors.New(a.notice)
-		}
-	}
-	a.proxy.SetUpstream(a.backup.Upstream, own)
-	if err := writeOwnedProxy(own, proxyBypassList); err != nil {
-		_ = restoreProxyValues(a.backup.Original)
-		a.backup = nil
-		_ = os.Remove(a.backupPath)
-		a.notice = "接管系统代理失败：" + err.Error()
-		return errors.New(a.notice)
-	}
-	verify, verr := readCurrentProxySettings()
-	if verr != nil || !verify.ProxyEnable || !strings.EqualFold(verify.ProxyServer, own) {
-		_ = restoreProxyValues(a.backup.Original)
-		a.backup = nil
-		_ = os.Remove(a.backupPath)
-		a.notice = "系统代理设置未能生效（可能被安全软件拦截）"
-		return errors.New(a.notice)
-	}
-	a.filterOn.Store(true)
-	a.sysOwned.Store(true)
-	a.notice = ""
-	a.updateTray()
-	return nil
-}
-
-// restoreProxyForSystemShutdown synchronously restores the original system
-// proxy and removes the backup file. It is called from the WM_ENDSESSION
-// handler and therefore avoids UI/listener work so it returns quickly before
-// Windows may force-terminate the process.
-func (a *App) restoreProxyForSystemShutdown() {
-	if a.opts.NoSystemProxy {
-		log.Printf("system shutdown: safe mode, system proxy untouched")
-		return
-	}
-	t0 := time.Now()
-	a.sysMu.Lock()
-	defer a.sysMu.Unlock()
-	if a.backup == nil {
-		log.Printf("system shutdown: no proxy backup to restore")
-		return
-	}
-	cur, err := readCurrentProxySettings()
-	if err != nil {
-		log.Printf("system shutdown: read system proxy failed: %v", err)
-		return
-	}
-	if !(cur.ProxyEnable && strings.EqualFold(cur.ProxyServer, a.backup.OwnProxy) && cur.AutoConfigURL == "") {
-		log.Printf("system shutdown: system proxy was changed by another program (enable=%v server=%q); leaving it untouched",
-			cur.ProxyEnable, cur.ProxyServer)
-		a.backup = nil
-		_ = os.Remove(a.backupPath)
-		return
-	}
-	if err := restoreProxyValues(a.backup.Original); err != nil {
-		log.Printf("system shutdown: restore system proxy failed: %v", err)
-		return
-	}
-	log.Printf("system shutdown: original system proxy restored and backup removed in %s", time.Since(t0))
-	a.backup = nil
-	_ = os.Remove(a.backupPath)
-	a.filterOn.Store(false)
-	a.sysOwned.Store(false)
-}
-
-// disableProtection restores the original proxy if it is still ours. It
-// returns a non-fatal notice when another program changed proxy settings.
-func (a *App) disableProtection() (string, error) {
-	a.sysMu.Lock()
-	defer a.sysMu.Unlock()
-	if a.opts.NoSystemProxy {
-		a.filterOn.Store(false)
-		a.sysOwned.Store(false)
-		a.proxy.SetUpstream("", a.proxyAddr())
-		a.updateTray()
-		return "", nil
-	}
-	warning := ""
-	if a.backup != nil {
-		cur, err := readCurrentProxySettings()
-		if err != nil {
-			a.notice = "读取系统代理设置失败：" + err.Error()
-			return "", errors.New(a.notice)
-		}
-		if cur.ProxyEnable && strings.EqualFold(cur.ProxyServer, a.backup.OwnProxy) && cur.AutoConfigURL == "" {
-			log.Printf("proxy: restoring original system proxy (backup created at %s)", a.backup.CreatedAt)
-			if rerr := restoreProxyValues(a.backup.Original); rerr != nil {
-				log.Printf("proxy: restore system proxy failed: %v", rerr)
-				a.notice = "恢复系统代理失败：" + rerr.Error()
-				return "", errors.New(a.notice)
-			}
-			log.Printf("proxy: original system proxy restored; backup removed")
-		} else {
-			warning = "系统代理已被其他程序修改，Hush 保留了当前设置。"
-			a.notice = warning
-			log.Printf("proxy: system proxy changed by another program; keeping current settings")
-		}
-		a.backup = nil
-		_ = os.Remove(a.backupPath)
-	}
-	a.filterOn.Store(false)
-	a.sysOwned.Store(false)
-	a.proxy.SetUpstream("", a.proxyAddr())
-	a.notice = warning
-	a.updateTray()
-	return warning, nil
-}
-
-func (a *App) saveBackupLocked() error {
-	b, err := backupToJSON(a.backup)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(a.backupPath, b, 0o600)
-}
-
-func (a *App) updateTray() {
-	if a.tray != nil {
-		a.tray.SetStatus(a.Filtering())
 	}
 }
 

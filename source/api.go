@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -72,15 +71,18 @@ type updateDTO struct {
 }
 
 func (a *App) buildState() apiState {
-	exeMB := 0.0
-	if exe, err := os.Executable(); err == nil {
-		if st, serr := os.Stat(exe); serr == nil {
-			exeMB = float64(st.Size()) / (1024 * 1024)
-		}
+	// Memory figure is refreshed at most once every 2s: ReadMemStats is far
+	// more expensive than the rest of this snapshot.
+	a.memMu.Lock()
+	if time.Since(a.memCachedAt) > 2*time.Second {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		a.memCached = float64(ms.HeapAlloc) / (1024 * 1024)
+		a.memCachedAt = time.Now()
 	}
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	memMB := float64(ms.HeapAlloc) / (1024 * 1024)
+	memMB := a.memCached
+	a.memMu.Unlock()
+	exeMB := a.exeMB
 
 	a.sysMu.Lock()
 	upstream := ""
@@ -112,7 +114,7 @@ func (a *App) buildState() apiState {
 	return apiState{
 		App: appDTO{
 			Name: appName, Version: appVersion, APIPort: a.apiPort, ProxyPort: a.proxyPort,
-			DataDir: a.dataDir, StartedAt: a.started.Format(time.RFC3339), EdgeAvailable: edgeAvailable(),
+			DataDir: a.dataDir, StartedAt: a.started.Format(time.RFC3339), EdgeAvailable: a.edgeOK,
 			ExeSizeMB: exeMB, MemoryMB: memMB, GoVersion: runtime.Version(),
 		},
 		Protection: protectionDTO{
@@ -129,7 +131,7 @@ func (a *App) buildState() apiState {
 		LogsCount: a.logs.Count(),
 		Lists:     lists,
 		Custom:    customDTO{Rules: customRules, Blocks: a.customBlocks, Allows: a.customAllows, Ignored: a.customIgnore},
-		AutoStart: isAutoStartEnabled(),
+		AutoStart: a.autoStartOn.Load(),
 		Update:    updateDTO{Summary: summary, At: upAt, Updating: updating},
 	}
 }
@@ -225,6 +227,13 @@ func (a *App) handleLogs(w http.ResponseWriter, r *http.Request) {
 	limit := 200
 	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
 		limit = v
+	}
+	if raw := q.Get("sinceId"); raw != "" {
+		if since, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			entries := a.logs.Since(since, limit)
+			writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "count": len(entries), "total": a.logs.Count(), "incremental": true})
+			return
+		}
 	}
 	entries := a.logs.List(filter, query, limit)
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "count": len(entries), "total": a.logs.Count()})
@@ -339,6 +348,7 @@ func (a *App) handleAutoStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "设置开机自启失败："+err.Error())
 		return
 	}
+	a.autoStartOn.Store(*body.Enabled)
 	a.cfg.mu.Lock()
 	a.cfg.cfg.AutoStart = *body.Enabled
 	_ = a.cfg.saveLocked()
